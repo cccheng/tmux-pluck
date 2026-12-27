@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 base="$(cd "$(dirname "$0")" && pwd)"
-bin="$base/bin/tmux-open-hints"
 
 key="$(tmux show-option -gqv @jump-key)"
 key=${key:-f}
@@ -10,14 +9,11 @@ if [[ ! "$key" =~ ^[[:alnum:]_+.-]+$ || "$key" == -* ]]; then
     exit 1
 fi
 
-# TPM runs this file on install, update and every config reload.
-if ! make -sq -C "$base" all; then
-    export PATH="$PATH:$HOME/.cargo/bin"
-    tmux display-message "Jump · Building tmux-open-hints…"
-    if ! make -s -C "$base" all; then
-        tmux display-message "Jump · Build failed. Check your build tools and run make -C '$base'."
-        exit 1
-    fi
+# TPM suppresses stderr. Keep the installer runnable outside tmux for diagnostics.
+source_build="$(tmux show-option -gqv @jump-build-from-source)"
+if ! bin="$("$base/scripts/install.sh" "$source_build")"; then
+    tmux display-message "Jump · Install failed. Run '$base/scripts/install.sh' ${source_build} for details."
+    exit 1
 fi
 
 bind_hint_keys() {
@@ -54,7 +50,10 @@ old="$(tmux show-option -gqv @jump-bound-key)"
 bind_jump | tmux source-file -
 if [[ -n "$old" && "$old" != "$key" ]]; then
     binding="$(tmux list-keys -T prefix -- "$old" 2>/dev/null || true)"
-    if [[ "$binding" == *"$bin"* ]]; then
+    # A reload may change both the key and the installation mode.
+    if [[ "$binding" == *"switch-client -T jump-hint "* &&
+          ( "$binding" == *"$base/bin/tmux-open-hints"* ||
+            "$binding" == *"$base/prebuilt/tmux-open-hints"* ) ]]; then
         tmux unbind-key -T prefix -- "$old"
     fi
 fi
