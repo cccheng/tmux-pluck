@@ -3,9 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/plugin/scripts" "$work/tools" "$work/pkg"
 cp scripts/install.sh "$work/plugin/scripts/"
+cp jump.tmux themes.txt "$work/plugin/"
 cd "$work/plugin"
 export PATH="$work/tools:$PATH" FIXTURES="$work"
 cat > "$work/tools/uname" <<'SH'
@@ -78,3 +80,35 @@ fixture Darwin arm64 1.2.0 macos-universal
 ARCH=x86_64 ./scripts/install.sh >/dev/null
 [[ $(wc -l < "$work/requests") -eq 5 && ! -e $work/unexpected-build ]]
 echo 'Prebuilt installation, cache, upgrade and integrity checks passed.'
+
+# Exercise the real TPM entry point with both installs already cached.
+unset TMUX TMUX_PANE
+export TERM=xterm-256color SHELL=/bin/sh
+rm "$work/tools/make"
+mkdir bin
+cp prebuilt/tmux-open-hints bin/
+echo 'all: bin/tmux-open-hints' > Makefile
+server() { tmux -S "$work/server" -f /dev/null "$@"; }
+server new-session -d -s reload 'sleep 60'
+trap 'server kill-server 2>/dev/null || true; rm -rf -- "$work"' EXIT
+reload() {
+    server set-option -g @jump-build-from-source "$1"
+    server set-option -g @jump-key "$2"
+    server run-shell "$PWD/jump.tmux"
+    server list-keys -T prefix "$2" | grep -Fq "$PWD/$3/tmux-open-hints"
+}
+reload on J bin
+reload off K prebuilt
+if server list-keys -T prefix J 2>/dev/null | grep -q jump-hint; then
+    echo 'Old source binding survived the switch to prebuilt.' >&2
+    exit 1
+fi
+reload on J bin
+if server list-keys -T prefix K 2>/dev/null | grep -q jump-hint; then
+    echo 'Old prebuilt binding survived the switch to source.' >&2
+    exit 1
+fi
+server bind-key J display-message "$PWD/bin/tmux-open-hints"
+reload off K prebuilt
+server list-keys -T prefix J | grep -q display-message
+echo 'Key changes across installation modes passed.'

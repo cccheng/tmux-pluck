@@ -50,7 +50,10 @@ old="$(tmux show-option -gqv @jump-bound-key)"
 bind_jump | tmux source-file -
 if [[ -n "$old" && "$old" != "$key" ]]; then
     binding="$(tmux list-keys -T prefix -- "$old" 2>/dev/null || true)"
-    if [[ "$binding" == *"$bin"* ]]; then
+    # A reload may change both the key and the installation mode.
+    if [[ "$binding" == *"switch-client -T jump-hint "* &&
+          ( "$binding" == *"$base/bin/tmux-open-hints"* ||
+            "$binding" == *"$base/prebuilt/tmux-open-hints"* ) ]]; then
         tmux unbind-key -T prefix -- "$old"
     fi
 fi
