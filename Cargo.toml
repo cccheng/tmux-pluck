@@ -1,10 +1,9 @@
 [package]
-name = "tmux-open-hints"
-version = "0.1.0"
+name = "tmux-pluck"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Open and copy terminal links and paths with inline keyboard hints in tmux."
-repository = "https://github.com/yayoi111/tmux-open-hints"
+description = "Copy, paste or open what is on a tmux pane with inline keyboard hints."
 rust-version = "1.85"
 publish = false
 

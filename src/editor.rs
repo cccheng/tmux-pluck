@@ -1,22 +1,12 @@
-//! EDITOR names a single trusted executable. This module builds its arguments.
-use crate::target::Location;
-use crate::tmux;
+//! `EDITOR` names a single trusted executable. This module builds its arguments.
+use crate::target::FileTarget;
 use crate::Result;
-use std::env;
 use std::path::Path;
-use std::process::Command;
-
-pub fn command(window: &str, path: &Path, location: Option<&Location>) -> Result<Command> {
-    let editor = env::var("EDITOR").unwrap_or_default();
-    build(&editor, window, path, location)
-}
 
 fn executable_name(editor: &str) -> Result<&str> {
-    if editor.trim().is_empty() {
-        return Err("Set EDITOR to open file locations.".into());
-    }
     let path = Path::new(editor);
-    let bare_name = !editor.starts_with('-')
+    let bare_name = !editor.is_empty()
+        && !editor.starts_with('-')
         && editor
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_+.".contains(&c));
@@ -28,135 +18,78 @@ fn executable_name(editor: &str) -> Result<&str> {
         .ok_or_else(|| "Invalid EDITOR executable.".into())
 }
 
-fn build(editor: &str, window: &str, path: &Path, location: Option<&Location>) -> Result<Command> {
+/// The command line that opens a file at its location.
+pub fn command(editor: &str, file: &FileTarget) -> Result<Vec<String>> {
     let name = executable_name(editor)?;
-    let mut cmd = match name {
-        "code" | "code-insiders" | "codium" | "cursor" | "zed" => Command::new(editor),
-        _ => tmux::editor_window(window, name, editor),
-    };
-    let Some(Location { line, column }) = location else {
-        if matches!(name, "nvim" | "vim") {
-            cmd.arg("--");
-        }
-        cmd.arg(path);
-        return Ok(cmd);
-    };
-    match name {
-        "nvim" | "vim" => {
-            let position = match column {
-                Some(col) => format!("+call cursor({line},{col})"),
-                None => format!("+{line}"),
-            };
-            cmd.arg(position).arg("--").arg(path);
-        }
-        "vi" | "nano" | "emacs" | "emacsclient" => {
-            let position = match (name, column) {
-                ("nano", Some(col)) => format!("+{line},{col}"),
-                _ => format!("+{line}"),
-            };
-            cmd.arg(position).arg(path);
-        }
-        "code" | "code-insiders" | "codium" | "cursor" | "hx" | "zed" => {
-            if !matches!(name, "hx" | "zed") {
-                cmd.arg("--goto");
+    let path = file.path.to_string_lossy().into_owned();
+    let mut command = vec![editor.to_owned()];
+    let vim = matches!(name, "nvim" | "vim");
+    if let Some(location) = &file.location {
+        let line = location.line;
+        match (name, location.column) {
+            ("nvim" | "vim", Some(column)) => {
+                command.push(format!("+call cursor({line},{column})"));
             }
-            let address = match column {
-                Some(col) => format!("{}:{line}:{col}", path.display()),
-                None => format!("{}:{line}", path.display()),
-            };
-            cmd.arg(address);
-        }
-        _ => {
-            // Editors without a known location syntax still receive the file.
-            cmd.arg(path);
+            ("nano", Some(column)) => command.push(format!("+{line},{column}")),
+            ("nvim" | "vim" | "vi" | "nano" | "emacs" | "emacsclient", _) => {
+                command.push(format!("+{line}"));
+            }
+            ("hx", column) => {
+                let column = column.map(|n| format!(":{n}")).unwrap_or_default();
+                command.push(format!("{path}:{line}{column}"));
+                return Ok(command);
+            }
+            // Other editors still receive the file.
+            _ => {}
         }
     }
-    Ok(cmd)
+    if vim {
+        command.push("--".into());
+    }
+    command.push(path);
+    Ok(command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::Location;
 
-    fn args(editor: &str) -> Vec<String> {
-        let cmd = build(
-            editor,
-            "@5",
-            Path::new("/tmp/a file"),
-            Some(&Location {
-                line: 12,
-                column: Some(7),
-            }),
-        )
-        .unwrap();
-        std::iter::once(cmd.get_program())
-            .chain(cmd.get_args())
-            .map(|s| s.to_str().unwrap().to_owned())
-            .collect()
+    fn args(editor: &str, location: Option<(u32, Option<u32>)>) -> Vec<String> {
+        let file = FileTarget {
+            path: "/tmp/a file".into(),
+            location: location.map(|(line, column)| Location { line, column }),
+        };
+        command(editor, &file).unwrap()
     }
 
     #[test]
-    fn editor_arguments_preserve_spaces_and_location() {
+    fn each_editor_gets_its_own_location_syntax() {
+        let place = Some((12, Some(7)));
         assert_eq!(
-            args("nvim"),
-            [
-                "tmux",
-                "new-window",
-                "-a",
-                "-t",
-                "@5",
-                "-n",
-                "nvim",
-                "nvim",
-                "+call cursor(12,7)",
-                "--",
-                "/tmp/a file"
-            ]
+            args("nvim", place),
+            ["nvim", "+call cursor(12,7)", "--", "/tmp/a file"]
         );
-        for editor in ["code", "cursor", "codium"] {
-            assert_eq!(args(editor), [editor, "--goto", "/tmp/a file:12:7"]);
-        }
-        assert_eq!(args("hx").last().unwrap(), "/tmp/a file:12:7");
-        assert_eq!(args("zed"), ["zed", "/tmp/a file:12:7"]);
-        assert!(args("nano").ends_with(&["+12,7".into(), "/tmp/a file".into()]));
-        let cmd = build(
-            "vim",
-            "@5",
-            Path::new("/tmp/a file"),
-            Some(&Location {
-                line: 12,
-                column: None,
-            }),
-        )
-        .unwrap();
-        assert!(cmd.get_args().any(|s| s == "+12"));
+        assert_eq!(
+            args("vim", Some((12, None))),
+            ["vim", "+12", "--", "/tmp/a file"]
+        );
+        assert_eq!(args("vi", place), ["vi", "+12", "/tmp/a file"]);
+        assert_eq!(args("nano", place), ["nano", "+12,7", "/tmp/a file"]);
+        assert_eq!(args("hx", place), ["hx", "/tmp/a file:12:7"]);
+        assert_eq!(args("my-editor", place), ["my-editor", "/tmp/a file"]);
+        assert_eq!(args("nvim", None), ["nvim", "--", "/tmp/a file"]);
     }
 
     #[test]
-    fn editor_is_one_program_and_the_file_is_a_separate_argument() {
-        assert_eq!(
-            args("my-editor"),
-            [
-                "tmux",
-                "new-window",
-                "-a",
-                "-t",
-                "@5",
-                "-n",
-                "my-editor",
-                "my-editor",
-                "/tmp/a file"
-            ]
-        );
+    fn editor_is_one_program() {
         for invalid in [
             "",
             "  ",
             "code --wait",
             "nvim -u NONE",
             "./editor",
-            "../editor",
             "-foo",
-            ".",
             "..",
             "/",
         ] {

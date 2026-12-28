@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The nested client has no matching GUI window, so auto must use the popup.
-# No network, desktop clipboard or existing tmux server is used.
+# Drive the real popup through a tmux client that runs inside another tmux.
+# The outer server stands in for the terminal of the user: text that arrives
+# in its buffer was sent through OSC 52. No existing tmux server is used.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-unset TMUX TMUX_PANE DISPLAY WAYLAND_DISPLAY
+unset TMUX TMUX_PANE DISPLAY WAYLAND_DISPLAY EDITOR VISUAL
 export TERM=xterm-256color SHELL=/bin/sh
 work=$(mktemp -d)
-# tmux reports the physical path, including /private on macOS.
 work=$(cd "$work" && pwd -P)
 inner() { tmux -S "$work/inside" -f /dev/null "$@"; }
 outer() { tmux -S "$work/outside" -f /dev/null "$@"; }
@@ -16,426 +16,324 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-if [[ $(uname -s) == Darwin && -x bin/JumpOverlay ]]; then
-    swiftc macos/Geometry.swift tests/GeometryTests.swift -o "$work/check-grid"
-    "$work/check-grid"
-    read -r _ default_color < themes.txt
-    overlay="$PWD/bin/JumpOverlay"
-    (cd "$work" && env -u TMUX_JUMP_THEME "$overlay" --sample default.png)
-    TMUX_JUMP_THEME="$default_color" "$overlay" --sample "$work/explicit.png"
-    cmp "$work/default.png" "$work/explicit.png"
-fi
 
+fail() {
+    echo "FAILED at lines ${BASH_LINENO[*]}: $*" >&2
+    outer capture-pane -t terminal -p >&2 || true
+    exit 1
+}
 wait_for() {
-    for ((i=0; i<80; i++)); do
+    for ((i = 0; i < 80; i++)); do
         if "$@"; then return 0; fi
         sleep .05
     done
-    echo "Timed out waiting for $*" >&2
-    outer capture-pane -p >&2
-    exit 1
+    fail "timed out: $*"
 }
-visible() { outer capture-pane -t terminal -p | grep -Fq -- "$1"; }
-copied() { [[ $(inner show-buffer 2>/dev/null || true) == "$1" ]]; }
-active_theme() { [[ $(inner show -gqv @jump-theme) == "$1" ]]; }
+screen() { outer capture-pane -t terminal -p; }
+visible() { grep -Fq -- "$1" <<< "$(screen)"; }
+hidden() { ! visible "$1"; }
+clipboard() { [[ $(outer show-buffer 2>/dev/null || true) == "$1" ]]; }
 prefix_active() { [[ $(inner display-message -p '#{client_key_table}') == prefix ]]; }
+window_is() { [[ $(inner display-message -p '#{window_name}') == "$1" ]]; }
+file_is() { [[ -f $1 && $(cat "$1") == "$2" ]]; }
 
-inner new-session -d -x 90 -y 22 -s check sh -c 'printf "Left pane\n"; sleep 90'
-inner set-option -g @jump-build-from-source on
-inner set-option -s set-clipboard off
-cat > "$work/pbcopy" <<'COPY'
-#!/bin/sh
-cat > "$(dirname "$0")/clipboard"
-COPY
-chmod +x "$work/pbcopy"
-inner set-option -s copy-command "$work/pbcopy"
-[[ $(inner show-options -sv copy-command) == "$work/pbcopy" ]]
-inner set-option -g display-time 600
-inner set-option -s escape-time 20
-inner split-window -h -l 56 sh -c 'printf "  Docs     (https://example.org/docs).\n  File     src/main.rs:42:7\n"; sleep 90'
-# A TPM reload must preserve existing shortcuts and reuse a current build.
-inner bind-key T display-message preserved
-inner run-shell "$PWD/jump.tmux"
-inner list-keys -T prefix T | grep -q preserved
-inner unbind-key T
-inner run-shell "$PWD/jump.tmux"
-make -sq all
-outer new-session -d -x 90 -y 23 -s terminal env -u TMUX -u TMUX_PANE tmux -S "$work/inside" attach -t check
-outer set-option -s set-clipboard off
-wait_for visible 'https://example.org/docs'
-outer send-keys C-b
-wait_for prefix_active
-outer send-keys f
-wait_for visible 'https://example.org/docs). a'
-[[ $(inner display-message -p '#{client_key_table}') == root ]]
-outer send-keys A
-wait_for copied 'https://example.org/docs'
-wait_for visible 'Copied'
-printf %s 'https://example.org/docs' > "$work/expected-copy"
-cmp "$work/expected-copy" "$work/clipboard"
-sleep 1
-if visible 'Copied'; then
-    echo 'The notification outlasted the configured display time.' >&2
-    exit 1
-fi
-outer send-keys C-b T
-wait_for visible 'Jump colors'
-outer send-keys m
-wait_for active_theme mint
-# An explicit terminal override must work without reloading the bindings.
-inner set-option -g @jump-renderer terminal
-outer send-keys C-b f
-wait_for visible 's src/main.rs:42'
-outer capture-pane -ep | grep -q '150;239;204'
-outer send-keys Escape
-wait_for visible 'File     src/main.rs:42'
-visible 'Left pane'
-copied 'https://example.org/docs'
-echo "Terminal renderer passed."
+# "start" returns after the popup is gone, and both are children of the server.
+closed() { ! pgrep -P "$(inner display-message -p '#{pid}')" -x tmux-pluck >/dev/null; }
 
-# An unsupported shell command or a failed helper must leave the buffer intact.
-for command in "$work/pbcopy | touch $work/unexpected" "$work/missing/pbcopy"; do
-    inner set-option -s copy-command "$command"
-    inner set-buffer 'previous value'
-    outer send-keys C-b f
-    wait_for visible 's src/main.rs:42'
-    outer send-keys S
-    wait_for copied 'src/main.rs:42:7'
-    wait_for visible 'Copied to the tmux buffer only'
-    [[ ! -e "$work/unexpected" ]]
-    cmp "$work/expected-copy" "$work/clipboard"
-done
-echo "Clipboard settings and notification timing passed."
-
-# Two sessions on the same server share bindings, but only one requests a
-# native panel. The second nested client has no matching desktop window.
-inner new-session -d -s other -x 90 -y 22 sh -c 'echo "https://example.org/other"; sleep 60'
-inner set-option -t other @jump-renderer native
-outer new-session -d -x 90 -y 23 -s second env -u TMUX -u TMUX_PANE tmux -S "$work/inside" attach -t other
-second_visible() { outer capture-pane -t second -p | grep -Fq -- "$1"; }
-wait_for second_visible 'https://example.org/other'
-outer send-keys -t terminal C-b f
-wait_for visible 's src/main.rs:42'
-outer send-keys -t second C-b f
-wait_for second_visible 'Jump '
-visible 's src/main.rs:42'
-[[ $(inner list-clients -F '#{client_key_table}' | sort -u) == root ]]
-outer send-keys -t terminal Escape
-wait_for visible 'File     src/main.rs:42'
-outer kill-session -t second
-inner kill-session -t other
-echo "Independent client renderer choices passed."
-
-# Changing the prefix binding on reload should only retire our own old key.
-inner set-option -g @jump-key J
-inner run-shell "$PWD/jump.tmux"
-if inner list-keys -T prefix f 2>/dev/null | grep -q 'tmux-open-hints'; then
-    echo 'Old Jump binding survived the key change.' >&2
-    exit 1
-fi
-outer send-keys C-b J
-wait_for visible 's src/main.rs:42'
-outer send-keys Escape
-wait_for visible 'File     src/main.rs:42'
-inner bind-key J display-message custom
-inner set-option -g @jump-key f
-inner run-shell "$PWD/jump.tmux"
-inner list-keys -T prefix J | grep -q custom
-
-# The client may switch windows while the original target is still present.
-# Use the real key socket in dry-run mode. No open or clipboard commands run.
-read -r pid tty pane <<< "$(inner list-clients -F '#{client_pid} #{client_tty} #{pane_id}')"
-server="$work/inside,$(inner display-message -p '#{pid}'),0"
-dry_jump() { TMUX="$server" "$PWD/bin/tmux-open-hints" "$@"; }
-dry_jump test-ui "$pid" "$tty" "$pane" >"$work/result" 2>&1 &
-job=$!
-wait_for grep -qs FRAME "$work/result"
-inner new-window -n another sh -c 'echo "Another window"; sleep 60'
-wait_for visible 'Another window'
-dry_jump key "$pid" "$tty" a
-wait "$job"
-grep -q 'The active pane changed' "$work/result"
-! grep -q ACTION "$work/result" || exit 1
-inner select-window -t "$pane"
-wait_for visible 'File     src/main.rs:42'
-EDITOR=code dry_jump test-ui "$pid" "$tty" "$pane" >"$work/editor" 2>&1 &
-job=$!
-wait_for grep -qs FRAME "$work/editor"
-# Changing the theme alone must not invalidate the active selection.
-inner set-option -g @jump-theme blue
-dry_jump key "$pid" "$tty" s
-wait "$job"
-grep -Fq 'ACTION ["code", "--goto", "' "$work/editor"
-grep -Fq '/src/main.rs:42:7"]' "$work/editor"
-echo "Custom key, client switch, theme change, and editor location tests passed."
-
-# A missing or invalid EDITOR must not launch an alternative application.
-reject_editor() {
-    local file="$work/preview"
-    : >"$file"
-    EDITOR="$1" VISUAL=zed dry_jump test-ui "$pid" "$tty" "$pane" >"$file" 2>&1 &
-    job=$!
-    wait_for grep -qs FRAME "$file"
-    dry_jump key "$pid" "$tty" s
-    wait "$job"
-    grep -Fq "$2" "$file"
-    ! grep -q '^ACTION ' "$file" || exit 1
+# Open the hints with prefix and a key, and wait for the given badge.
+hints() {
+    wait_for closed
+    outer send-keys -t terminal C-b
+    wait_for prefix_active
+    outer send-keys -t terminal "${2:-p}"
+    wait_for visible "$1"
 }
-reject_editor "" "Set EDITOR"
-reject_editor "code --wait" "without flags"
+press() { outer send-keys -t terminal "$@"; }
+window() {
+    inner new-window -c "$work" -n "$1" "$2"
+    wait_for window_is "$1"
+}
 
-# Run an isolated terminal editor through the real popup. The path is
-# intentionally missing, just as it might be in a pane outside a project.
-mkdir -p "$work/my editors"
-cat > "$work/my editors/nvim" <<'EDITOR_SCRIPT'
+inner new-session -d -x 90 -y 22 -s check -n first "printf 'Left pane\n'; sleep 300"
+inner set-option -g automatic-rename off
+inner set-option -g allow-rename off
+inner set-option -g display-time 400
+inner set-option -s escape-time 20
+inner split-window -h -l 56 "printf '  Docs     (https://example.org/docs).\n  File     src/main.rs:42:7\n'; sleep 300"
+inner run-shell "$PWD/pluck.tmux"
+outer new-session -d -x 90 -y 23 -s terminal \
+    env -u TMUX -u TMUX_PANE tmux -S "$work/inside" attach -t check
+outer set-option -s set-clipboard on
+wait_for visible 'https://example.org/docs'
+
+# A hint copies to the terminal of the client, and the popup goes away.
+hints 'https://example.org/docs). a'
+visible 'Left pane' || fail 'the popup covers another pane'
+visible 's src/main.rs:42:7' || fail 'no badge at the path'
+press a
+wait_for clipboard 'https://example.org/docs'
+wait_for visible 'Pluck · Copied'
+wait_for hidden 'Pluck · Copied'
+hints 's src/main.rs:42:7'
+press s
+wait_for clipboard 'src/main.rs:42:7'
+# A wrong key keeps the hints, and Escape closes them.
+hints 's src/main.rs:42:7'
+press 9
+press Escape
+wait_for hidden 's src/main.rs:42:7'
+clipboard 'src/main.rs:42:7' || fail 'Escape copied'
+echo 'ok: copy, message, cancel'
+
+# The hints stay correct when the status line is at the top.
+inner set-option -g status-position top
+hints 's src/main.rs:42:7'
+[[ $(grep -c 'src/main.rs:42:7' <<< "$(screen)") == 1 ]] || fail 'the popup is not over the pane'
+press Escape
+wait_for hidden 's src/main.rs:42:7'
+inner set-option -g status-position bottom
+echo 'ok: status line at the top'
+
+# Wide text, line drawing, colors, and a kernel trace.
+cat > "$work/mixed.sh" <<'SH'
+printf 'first abc1234def\n'
+printf '中文路徑 docs/測試/readme.md 後面 192.168.10.20 文字\n'
+printf '\033(0lqqk\033(B box/file.c:3\n'
+printf '\033[31mred\033[0m plain\n'
+printf ' ? __schedule+0x2d8/0x870\n'
+printf 'ends with; semi;colon https://example.org/x?a;b\n'
+sleep 300
+SH
+window mixed "sh $work/mixed.sh"
+wait_for visible 'semi;colon'
+hints 'firstqabc1234def'
+visible '中文路徑ddocs/測試/readme.md 後面w192.168.10.20 文字' || fail 'wide text moved'
+visible '┌──┐fbox/file.c:3' || fail 'line drawing changed'
+visible ' ?s__schedule+0x2d8/0x870' || fail 'no badge at the kernel trace'
+styled=$(outer capture-pane -t terminal -ep)
+grep -q $'\033\\[2mfirst' <<< "$styled" || fail 'text outside the targets is not dim'
+grep -Eq $'\033\\[[0-9;]*31[0-9;]*mred' <<< "$styled" || fail 'the red text lost its color'
+press d
+wait_for clipboard 'docs/測試/readme.md'
+hints 'firstqabc1234def'
+press s
+wait_for clipboard '__schedule+0x2d8/0x870'
+# Rows that fill the pane, and a wide character that does not fit in the last column.
+cat > "$work/full.sh" <<'SH'
+printf '%089dX\n' 0 | tr 0 -
+printf '%089d中文 src/w.c\n' 0 | tr 0 -
+sleep 300
+SH
+window full "sh $work/full.sh"
+wait_for visible 'src/w.c'
+hints '中文asrc/w.c'
+visible '--X' || fail 'the last column of a full row is blank'
+press a
+wait_for clipboard 'src/w.c'
+wait_for closed
+inner select-window -t mixed
+echo 'ok: wide text, line drawing, colors, kernel trace, full rows'
+
+# Tab selects more than one target. Enter copies them on separate lines.
+hints 'firstqabc1234def'
+press Tab
+wait_for visible ' MULTI 0'
+press q
+wait_for visible ' MULTI 1'
+press w a
+wait_for visible ' MULTI 3'
+press w
+wait_for visible ' MULTI 2'
+press Enter
+wait_for clipboard $'abc1234def\nhttps://example.org/x?a;b'
+wait_for visible 'Copied 2 items'
+echo 'ok: multiple targets'
+
+# A final semicolon is a command separator for tmux unless it is escaped.
+inner set-option -g @pluck-pattern-tail 'semi[;]'
+hints 'with;asemi;colon'
+press a
+wait_for clipboard 'semi;'
+inner set-option -gu @pluck-pattern-tail
+echo 'ok: final semicolon'
+
+# Shift pastes into the pane, and never presses Enter.
+window typing "echo 'see src/a.c and src/b.c'; stty -echo; cat > $work/typed"
+wait_for visible 'see src/a.c'
+hints 'seeasrc/a.c'
+press A
+wait_for hidden 'seeasrc/a.c'
+hints 'seeasrc/a.c'
+press Tab a s Space
+wait_for hidden 'seeasrc/a.c'
+sleep .2
+file_is "$work/typed" '' || fail 'the paste pressed Enter'
+press Enter
+wait_for file_is "$work/typed" 'src/a.csrc/a.c src/b.c'
+[[ -z $(inner list-buffers -F '#{buffer_name}' | sed -n '/^pluck-/p') ]] || fail 'a paste buffer is left'
+echo 'ok: paste'
+
+# Open: a file in the editor, a directory with cd, and other text as a copy.
+mkdir -p "$work/my editors" "$work/dir with 'quote" "$work/src"
+echo 'x' > "$work/src/main.rs"
+cat > "$work/my editors/nvim" <<'SH'
 #!/bin/sh
-printf '%s\n' "$@" > "$TEST_EDITOR_LOG"
-EDITOR_SCRIPT
+printf '%s\n' "$PWD" "$@" > "$TEST_EDITOR_LOG"
+SH
 chmod +x "$work/my editors/nvim"
-inner set-environment -t check TEST_EDITOR_LOG "$work/argv"
-inner set-environment -t check EDITOR "$work/my editors/nvim"
-inner new-window -c "$work" -n outside sh -c 'echo "Outside     src/main.rs:42:7"; sleep 60'
-wait_for visible 'Outside     src/main.rs:42:7'
-outer send-keys C-b f
-wait_for visible 'a src/main.rs:42:7'
-outer send-keys a
-wait_for grep -qs '/src/main.rs$' "$work/argv"
-printf '%s\n' '+call cursor(42,7)' '--' "$(cd "$work" && pwd -P)/src/main.rs" > "$work/expected"
-cmp "$work/expected" "$work/argv"
-[[ ! -e "$work/src/main.rs" ]]
-echo "Editor, missing file, and invalid setting tests passed."
+ln -s "$work/dir with 'quote" "$work/link"
+inner set-environment -g TEST_EDITOR_LOG "$work/argv"
+inner set-environment -g EDITOR "$work/my editors/nvim"
+inner set-environment -g PS1 '$ '
+window open 'exec bash --norc -i'
+press "echo src/main.rs:42:7 ./link gone/file.c 10.0.0.1" Enter
+wait_for visible '10.0.0.1'
+wait_for visible '$ echo'
+press "clear; echo open: src/main.rs:42:7 ./link gone/file.c 10.0.0.1 | tr a a" Enter
+wait_for hidden 'tr a a'
+hints 'open:asrc/main.rs:42:7'
+press '\;'
+wait_for visible ' OPEN'
+press a
+wait_for file_is "$work/argv" "$work"$'\n+call cursor(42,7)\n--\n'"$work/src/main.rs"
+hints 'open:asrc/main.rs:42:7'
+press '\;' s
+wait_for visible "cd '$work/link'"
+sleep .2
+directory_is() { [[ $(inner display-message -p '#{pane_current_path}') == "$1" ]]; }
+directory_is "$work" || fail 'cd ran without Enter'
+press Enter 'pwd > pwd.txt' Enter
+wait_for file_is "$work/link/pwd.txt" "$work/link"
+press "cd ..; clear; echo open: gone/file.c 10.0.0.1 | tr a a" Enter
+wait_for hidden 'tr a a'
+hints 'open:agone/file.c'
+press '\;' a
+wait_for clipboard 'gone/file.c'
+wait_for visible 'No such file. Copied instead.'
+# At a continuation prompt, the first half of the command must not run.
+press 'clear; echo go: ./link' Enter
+wait_for hidden 'clear'
+press "echo half > $work/half; echo \\" Enter
+continues() { grep -qx '>' <<< "$(screen)"; }
+wait_for continues
+hints 'go:a./link'
+press '\;' a
+wait_for visible "cd '$work/link'"
+sleep .2
+[[ ! -e $work/half ]] || fail 'cd ran a half-typed command'
+press C-c
+# Another program than a shell must not receive cd.
+window busy "echo 'other ./link'; exec cat > $work/busy"
+wait_for visible 'other ./link'
+before=$(inner list-windows -t check -F x | wc -l)
+hints 'othera./link'
+press '\;' a
+more_windows() { [[ $(inner list-windows -t check -F x | wc -l) -gt $before ]]; }
+wait_for more_windows
+wait_for directory_is "$work/dir with 'quote"
+file_is "$work/busy" '' || fail 'cd went to a program that is not a shell'
+# The same for a program that replaces the shell while the hints are open.
+window swap 'exec bash --norc -i'
+pane=$(inner display-message -p '#{pane_id}')
+program_is() { [[ $(inner display-message -p -t "$pane" '#{pane_current_command}') == "$1" ]]; }
+wait_for visible '$'
+press "clear; echo then: ./link; sleep 1; exec cat > $work/swap" Enter
+wait_for hidden 'clear'
+hints 'then:a./link'
+wait_for program_is cat
+before=$(inner list-windows -t check -F x | wc -l)
+press '\;' a
+wait_for more_windows
+sleep .2
+file_is "$work/swap" '' || fail 'cd went to the program that replaced the shell'
+# And for a shell script that reads its input.
+window script "exec bash -c 'echo ask: ./link; read -r line; echo \"got \$line\" > $work/line; sleep 300'"
+wait_for visible 'ask: ./link'
+before=$(inner list-windows -t check -F x | wc -l)
+hints 'ask:a./link'
+press '\;' a
+wait_for more_windows
+sleep .2
+[[ ! -e $work/line ]] || fail 'cd went to a shell script'
+# A script that reads single keys has the same terminal mode as a prompt.
+for keys in -e -n1; do
+    window ask "exec bash -c 'echo ask: ./link; read -r $keys line; echo \"got \$line\" > $work/line; sleep 300'"
+    wait_for visible 'ask: ./link'
+    before=$(inner list-windows -t check -F x | wc -l)
+    hints 'ask:a./link'
+    press '\;' a
+    wait_for more_windows
+    sleep .2
+    [[ ! -e $work/line ]] || fail 'cd answered the question of a script'
+done
+echo 'ok: open'
 
-# Output moves the URL up by one row. The hint and its action must agree.
-# shellcheck disable=SC2016
-inner new-window -n stream sh -c '
-    printf "Starting\nURL   https://example.org/live\n"
-    read -r rows
-    while [ "$rows" -gt 0 ]; do echo Building; rows=$((rows - 1)); done
-    sleep 60'
-wait_for visible 'https://example.org/live'
-pane="$(inner display-message -p '#{pane_id}')"
-height="$(inner display-message -p '#{pane_height}')"
-dry_jump test-ui "$pid" "$tty" "$pane" >"$work/live" 2>&1 &
-job=$!
-wait_for grep -qs '^FRAME 6 1 .* a ' "$work/live"
-inner send-keys "$((height - 3))" Enter
-wait_for grep -q '^FRAME 6 0 .* a ' "$work/live"
-dry_jump key "$pid" "$tty" a
-wait "$job"
-grep -q '^ACTION .*https://example.org/live' "$work/live"
-echo "Live hint followed scrolling output."
+# Custom patterns come first. The options select patterns and an action.
+inner set-option -g @pluck-pattern-ticket '(?<match>[A-Z]+-[0-9]+)(?:%Y|#H|:)'
+inner bind-key -T prefix u run-shell -b "#{@pluck-cli} start --patterns url"
+inner bind-key -T prefix t run-shell -b \
+    "#{@pluck-cli} start --patterns ticket --action 'cat > $work/action; exit 0;'"
+window custom "echo 'fix ABC-12345: https://example.org/t 1.2.3.4'; exec sleep 300"
+wait_for visible 'ABC-12345'
+hints 'fixaABC-12345:shttps'
+press Escape
+wait_for visible 'fix ABC-12345: https://example.org/t 1.2.3.4'
+hints 'fix ABC-12345:ahttps://example.org/t 1.2.3.4' u
+press a
+wait_for clipboard 'https://example.org/t'
+hints 'fixaABC-12345: https://example.org/t 1.2.3.4' t
+press a
+wait_for file_is "$work/action" 'ABC-12345'
+clipboard 'https://example.org/t' || fail 'a custom action also copied'
+inner set-option -g @pluck-pattern-ticket '('
+outer send-keys -t terminal C-b p
+wait_for visible 'Pluck · '
+visible '@pluck-pattern-ticket' || fail 'the error does not name the option'
+inner set-option -gu @pluck-pattern-ticket
+echo 'ok: custom patterns and actions'
 
-# Exercise the entire bridge without launching a model or opening real files.
-if command -v python3 >/dev/null; then
-    python3 -I -S tests/agent_links.py
-    script="$PWD/scripts/agent-links.py"
-    shared_stop() {
-        HOME="$work" TMUX="$server" TMUX_PANE=%99999 python3 -I -S "$script" codex \
-            <<< "{\"hook_event_name\":\"Stop\",\"session_id\":\"$1\",\"last_assistant_message\":\"$2\"}" >/dev/null
-    }
-    check_document() {
-        local job result="$work/answer"
-        dry_jump test-ui "$pid" "$tty" "$pane" >"$result" 2>&1 &
-        job=$!
-        wait_for grep -qs "^FRAME $1 .* a " "$result"
-        dry_jump key "$pid" "$tty" a
-        wait "$job"
-        grep '^ACTION ' "$result" | grep -Fq "file://$work/${2:-demo%20file.html}"
-    }
-    conversation=ae62c053-44fe-4a93-beca-789b15c6488e
-    log="$work/.gemini/antigravity-cli/brain/$conversation/.system_generated/logs/transcript.jsonl"
-    mkdir -p "$(dirname "$log")"
-    touch "$work/demo file.html" "$work/chart.png" "$work/timings.csv"
-    message="[HTML demo]($work/demo file.html) | [Chart]($work/chart.png) | [Data]($work/timings.csv)"
-    echo 'fn main() { std::thread::sleep(std::time::Duration::from_secs(60)) }' |
-        rustc - -o "$work/mock"
-    for agent in codex claude agy gemini cursor-agent opencode demo-cli; do
-        cp "$work/mock" "$work/$agent"
-        inner new-window -n "mock-$agent" sh -c \
-            "printf '  \\033[4m\\033[38;2;99;168;248mHTML demo\\033[0m | \\033[4mChart\\033[0m | \\033[4mData\\033[0m\\n'; exec '$work/$agent' 60"
-        wait_for visible 'HTML demo | Chart | Data'
-        pane=$(inner display-message -p '#{pane_id}')
-        adapter=("$agent")
-        case "$agent" in
-            codex|claude) payload="{\"hook_event_name\":\"Stop\",\"session_id\":\"test\",\"last_assistant_message\":\"$message\"}" ;;
-            agy)
-                printf '{"type":"PLANNER_RESPONSE","status":"DONE","source":"MODEL","content":"%s"}\n' "$message" > "$log"
-                payload="{\"hookEventName\":\"Stop\",\"fullyIdle\":true,\"terminationReason\":\"NO_TOOL_CALL\",\"conversationId\":\"$conversation\",\"transcriptPath\":\"$log\"}" ;;
-            gemini) payload="{\"hook_event_name\":\"AfterAgent\",\"session_id\":\"test\",\"prompt_response\":\"$message\"}" ;;
-            cursor-agent)
-                adapter=(cursor)
-                payload="{\"hook_event_name\":\"afterAgentResponse\",\"conversation_id\":\"test\",\"text\":\"$message\"}" ;;
-            opencode|demo-cli)
-                if [[ "$agent" == demo-cli ]]; then adapter=(--command "$agent"); fi
-                payload="{\"type\":\"assistant\",\"session_id\":\"test\",\"text\":\"$message\"}" ;;
-        esac
-        source_pane="$pane"
-        if [[ "$agent" == codex ]]; then source_pane=%99999; fi
-        HOME="$work" TMUX="$server" TMUX_PANE="$source_pane" python3 -I -S "$script" "${adapter[@]}" <<< "$payload" >/dev/null
-        [[ $(inner show -pqv -t "$pane" @jump-agent-links) == "$agent "* ]]
-        check_document '2 0 9'
-        outer send-keys C-b f
-        wait_for visible 'a HTML demo'
-        outer send-keys S
-        wait_for copied "file://$work/chart.png"
-        wait_for visible 'HTML demo | Chart | Data'
-        if [[ "$agent" == codex ]]; then
-            dry_jump test-ui "$pid" "$tty" "$pane" >"$work/stale" 2>&1 &
-            job=$!
-            wait_for grep -qs FRAME "$work/stale"
-            shared_stop test 'No files'
-            [[ $(inner show -pqv -t "$pane" @jump-agent-links) == *"|"* ]]
-            dry_jump key "$pid" "$tty" a
-            wait "$job"
-            ! grep -q '^ACTION ' "$work/stale" || exit 1
-        fi
-        echo "Local document hook passed for $agent."
-    done
+# The hint copies what the user saw, even when the output moves on.
+window stream "echo 'saw src/then.c'; read -r _; seq 100; echo 'now src/now.c'; exec sleep 300"
+wait_for visible 'saw src/then.c'
+pane=$(inner display-message -p '#{pane_id}')
+hints 'sawasrc/then.c'
+inner send-keys -t "$pane" Enter
+new_output() { grep -Fq 'now src/now.c' <<< "$(inner capture-pane -t "$pane" -p)"; }
+wait_for new_output
+press a
+wait_for clipboard 'src/then.c'
+# Copy mode shows older lines. Its scroll position must not change.
+inner copy-mode -t "$pane"
+inner send-keys -t "$pane" -X history-top
+wait_for visible 'saw src/then.c'
+position=$(inner display-message -p '#{scroll_position}')
+hints 'sawasrc/then.c'
+press a
+wait_for clipboard 'src/then.c'
+wait_for closed
+[[ $(inner display-message -p '#{scroll_position}') == "$position" ]] || fail 'copy mode moved'
+inner send-keys -t "$pane" -X cancel
+echo 'ok: changed output and copy mode'
 
-    # Register a document after it has scrolled off the screen, including
-    # the shared-server case where the original TMUX_PANE is stale.
-    cat > "$work/history.sh" <<'SH'
-printf 'Start\n  \033[4m\033[38;2;99;168;248mHTML preview\033[0m\n'
-printf '  https://example.org/scroll\n'
-for _ in {1..45}; do printf 'More output\n'; done
-printf 'The weekly report has finished rendering.\n'
-exec "$1" 60
+# A reload keeps a foreign binding and retires only our own old key.
+inner set-option -g @pluck-key H
+inner run-shell "$PWD/pluck.tmux"
+[[ -z $(inner list-keys -T prefix p 2>/dev/null || true) ]] || fail 'the old key is still bound'
+hints 'nowasrc/now.c' H
+press Escape
+inner bind-key -T prefix H display-message foreign
+inner set-option -g @pluck-key p
+inner run-shell "$PWD/pluck.tmux"
+grep -q foreign <<< "$(inner list-keys -T prefix H)" || fail 'a foreign binding is gone'
+
+# The plugin does not load in a tmux that a copy can crash.
+mkdir "$work/old"
+cat > "$work/old/tmux" <<SH
+#!/bin/sh
+case "\$*" in *'#{version}'*) echo 3.3a ;; *) exec '$(command -v tmux)' "\$@" ;; esac
 SH
-    inner new-window -n history bash "$work/history.sh" "$work/codex"
-    wait_for visible 'The weekly report has finished rendering.'
-    pane=$(inner display-message -p '#{pane_id}')
-    ! visible 'HTML preview' || exit 1
-    report="[HTML preview]($work/demo file.html)\nThe weekly report has finished rendering."
-    shared_stop scroll "$report"
-    [[ $(inner show -pqv -t "$pane" @jump-agent-links) == *"demo%20file.html"* ]]
-    inner copy-mode -t "$pane"
-    inner send-keys -t "$pane" -X history-top
-    wait_for visible 'HTML preview'
-    offset=$(inner display-message -p '#{scroll_position}')
-    [[ $offset -gt 0 ]]
-    shared_stop scroll "No new files."
-    check_document '2 1 12'
-    outer send-keys C-b f
-    wait_for visible 'a HTML preview'
-    outer send-keys A
-    wait_for copied "file://$work/demo%20file.html"
-    [[ $(inner display-message -p '#{scroll_position}') == "$offset" ]]
-    wait_for visible 'HTML preview'
-    dry_jump test-ui "$pid" "$tty" "$pane" >"$work/scroll-changed" 2>&1 &
-    job=$!
-    wait_for grep -qs FRAME "$work/scroll-changed"
-    inner send-keys -t "$pane" -X scroll-down
-    dry_jump key "$pid" "$tty" a || true
-    wait "$job"
-    ! grep -q '^ACTION ' "$work/scroll-changed" || exit 1
-    inner send-keys -t "$pane" -X cancel
-    echo 'Offscreen labels and tmux copy-mode scrolling passed.'
-
-    # A full-screen CLI keeps its own scrollback. Switch away during a turn
-    # and deliver its completion from a shared server with a stale pane ID.
-    cat > "$work/transcript.sh" <<'SH'
-printf '\033[?1049h\033[2;1H  Open \033[4m\033[38;2;99;168;248mHTML preview\033[0m here.\n'
-printf '\033[19;1HEarlier messages available. enter/esc latest'
-exec "$1" 60
-SH
-    inner new-window -n transcript bash "$work/transcript.sh" "$work/codex"
-    wait_for visible 'Earlier messages available'
-    pane=$(inner display-message -p '#{pane_id}')
-    [[ $(inner display-message -p '#{alternate_on}') == 1 ]]
-    shared_stop transcript "Open [HTML preview]($work/demo file.html) here."
-    inner new-window -n background sh -c 'echo "Another client window"; sleep 60'
-    wait_for visible 'Another client window'
-    shared_stop transcript "No additional attachments."
-    [[ -z $(inner show -pqv @jump-agent-links) ]]
-    [[ $(inner show -pqv -t "$pane" @jump-agent-links) == *"|codex "* ]]
-    inner select-window -t transcript
-    wait_for visible 'Earlier messages available'
-    check_document '7 1 12'
-    [[ $(head -1 "$work/answer" | tr -cd ';') == ';' ]]
-    echo 'Full-screen transcript and background completion passed.'
-
-    # The first reply with links can finish before this session has a pane
-    # mapping. Codex renders Markdown dashes as bullets with styled labels.
-    touch "$work/notes.md"
-    inner new-window -n bullets -c "$work" sh -c \
-        "printf '\\033[?1049h  • \\033[4m\\033[38;2;99;168;248m性能レポート\\033[0m\\n  • \\033[4m計測メモ\\033[0m\\n'; exec '$work/codex' 60"
-    wait_for visible '計測メモ'
-    pane=$(inner display-message -p '#{pane_id}')
-    inner new-window -n unrelated -c "$work" sh -c "echo 'Different conversation'; exec '$work/codex' 60"
-    wait_for visible 'Different conversation'
-    message='- [性能レポート](./demo%20file.html)\n- [計測メモ](./notes.md)'
-    HOME="$work" TMUX="$server" TMUX_PANE=%99999 python3 -I -S "$script" codex \
-        <<< "{\"hook_event_name\":\"Stop\",\"session_id\":\"bullets\",\"cwd\":\"$work\",\"last_assistant_message\":\"$message\"}" >/dev/null
-    [[ -z $(inner show -pqv @jump-agent-links) ]]
-    [[ $(inner show -pqv -t "$pane" @jump-agent-links) == *"demo%20file.html"*"notes.md"* ]]
-    inner select-window -t bullets
-    wait_for visible '性能レポート'
-    check_document '4 0 12'
-    outer send-keys C-b f
-    wait_for visible '•s計測メモ'
-    outer send-keys S
-    wait_for copied "file://$work/notes.md"
-    wait_for visible '性能レポート'
-    echo 'First Codex links in a background window and Japanese list labels passed.'
-
-    # A Markdown heading may be italic throughout, with only its link underlined.
-    inner new-window -n heading sh -c \
-        "printf 'Latest rankings\\n  \\033[1;3m\\033[38;2;194;134;63m### \\033[4m\\033[38;2;99;168;248mDashboard\\033[0m\\n'; exec '$work/codex' 60"
-    wait_for visible '### Dashboard'
-    pane=$(inner display-message -p '#{pane_id}')
-    shared_stop heading "Latest rankings\n### [Dashboard](<$work/demo file.html>)"
-    check_document '6 1 9'
-    echo 'Inline links in italic headings and angle-delimited paths passed.'
-
-    # Replay a saved answer after an overnight break. Keep the URI escaped
-    # for the opener, but check the decoded path again on every selection.
-    project="$work/"$'project-\xe2\x98\x85'
-    mkdir "$project"
-    doc="$project/change list.diff.txt"
-    touch "$doc"
-    inner new-window -c "$project" -n overnight sh -c \
-        "printf '  Open \\033[1;4m\\033[38;2;99;168;248mChanges\\033[0m here.\\n'; exec '$work/codex' 60"
-    wait_for visible 'Open Changes here.'
-    pane=$(inner display-message -p '#{pane_id}')
-    LC_ALL=C LANG=C shared_stop overnight "Open **[Changes](./change%20list.diff.txt)** here."
-    read -r owner deadline fields <<< "$(inner show -pqv -t "$pane" @jump-agent-links)"
-    inner set-option -p -t "$pane" @jump-agent-links "$owner $((deadline - 12 * 3600)) $fields"
-    check_document '7 0 7' 'project-%E2%98%85/change%20list.diff.txt'
-    dry_jump test-ui "$pid" "$tty" "$pane" >"$work/changed-file" 2>&1 &
-    job=$!
-    wait_for grep -qs FRAME "$work/changed-file"
-    chmod +x "$doc"
-    dry_jump key "$pid" "$tty" a || true
-    wait "$job"
-    ! grep -q '^ACTION ' "$work/changed-file" || exit 1
-    mv "$doc" "$work/retired"
-    dry_jump test-ui "$pid" "$tty" "$pane" >"$work/missing" 2>&1
-    grep -q 'No targets found' "$work/missing"
-    ln -s "$work/demo file.html" "$doc"
-    dry_jump test-ui "$pid" "$tty" "$pane" >"$work/symlink" 2>&1
-    grep -q 'No targets found' "$work/symlink"
-    echo 'Overnight text links and changed files passed.'
-
-    # A source label may itself look like a filename in the wrong directory.
-    # The registered path must reach EDITOR intact, without a line number.
-    mkdir "$work/source files"
-    source_path="$work/source files/agent-links.py"
-    touch "$source_path"
-    inner set-environment -t check TEST_EDITOR_LOG "$work/source-argv"
-    inner new-window -n source sh -c \
-        "printf '  Open \\033[1;4m\\033[38;2;99;168;248magent-links.py\\033[0m here.\\n'; exec '$work/codex' 60"
-    wait_for visible 'Open agent-links.py here.'
-    shared_stop source "Open [agent-links.py]($source_path) here."
-    outer send-keys C-b f
-    wait_for visible 'Openaagent-links.py here.'
-    outer send-keys A
-    wait_for copied "file://$work/source%20files/agent-links.py"
-    wait_for visible 'Open agent-links.py here.'
-    outer send-keys C-b f
-    wait_for visible 'Openaagent-links.py here.'
-    outer send-keys a
-    wait_for grep -qs '/agent-links.py$' "$work/source-argv"
-    printf '%s\n' '--' "$source_path" > "$work/source-expected"
-    cmp "$work/source-expected" "$work/source-argv"
-    echo 'Source links use EDITOR and copy the original URI.'
-fi
+chmod +x "$work/old/tmux"
+inner unbind-key -T prefix p
+if TMUX="$work/inside,0,0" PATH="$work/old:$PATH" ./pluck.tmux; then fail 'loaded in tmux 3.3a'; fi
+[[ -z $(inner list-keys -T prefix p 2>/dev/null || true) ]] || fail 'bound a key in tmux 3.3a'
+echo 'ok: key changes, old tmux'
